@@ -14,15 +14,14 @@ A Model Context Protocol (MCP) server for comprehensive domain analysis: WHOIS, 
 3. [Project Structure](#project-structure)
 4. [Requirements](#requirements)
 5. [Installation](#installation)
-6. [Deployment](#deployment)
-7. [Usage](#usage)
-8. [API Reference](#api-reference)
-9. [Configuration](#configuration)
-10. [Troubleshooting](#troubleshooting)
-11. [Security Considerations](#security-considerations)
-12. [Support and Contribution](#support-and-contribution)
-13. [License](#license)
-14. [Acknowledgments](#acknowledgments)
+6. [Usage](#usage)
+7. [API Reference](#api-reference)
+8. [Troubleshooting](#troubleshooting)
+9. [Tests](#tests)
+10. [Security Considerations](#security-considerations)
+11. [Support and Contribution](#support-and-contribution)
+12. [License](#license)
+13. [Acknowledgments](#acknowledgments)
 
 ---
 
@@ -34,9 +33,9 @@ The Domain Tools MCP Server is a Model Context Protocol (MCP) server that provid
 
 ## Features
 
-- **WHOIS Information**: Get detailed domain registration data.
+- **WHOIS Information**: Get detailed domain registration data, with RDAP filling in what WHOIS lacks (such as `.dev` and `.app`).
 - **DNS Records**: Query various DNS record types (A, AAAA, MX, NS, TXT, CNAME, SOA).
-- **DNS Health Checks**: Identify common DNS configuration issues.
+- **DNS Health Checks**: Identify common DNS configuration issues, including missing SPF and DMARC records.
 - **Comprehensive Analysis**: Complete domain assessment in one tool.
 
 ---
@@ -46,10 +45,11 @@ The Domain Tools MCP Server is a Model Context Protocol (MCP) server that provid
 ```
 .
 ├── domain_tools_server.py   # Main server implementation
+├── test_domain_tools.py     # Offline tests
 ├── requirements.txt
 ├── .gitignore
-├── README.md
-└── ...
+├── LICENSE
+└── readme.md
 ```
 
 ---
@@ -92,53 +92,36 @@ python -c "import mcp, dns.resolver, whois; print('All dependencies installed su
 
 ---
 
-## Deployment
+## Usage
 
-### Local Development
+The server talks to its client over standard input and output. The client starts it when needed and stops it afterwards, so don't run it as a background service: with no client connected, it exits.
+
+In the examples below, use the full path to the Python inside your virtual environment, so that the dependencies are found.
+
+### Claude Code
 
 ```bash
-python domain_tools_server.py
+claude mcp add --scope user domain-tools -- /path/to/domain-tools-mcp-server/domain-tools-env/bin/python /path/to/domain-tools-mcp-server/domain_tools_server.py
 ```
 
-Or make it executable:
-```bash
-chmod +x domain_tools_server.py
-./domain_tools_server.py
+### Claude Desktop, Cursor and other clients
+
+Add this to the client's MCP configuration file:
+
+```json
+{
+  "mcpServers": {
+    "domain-tools": {
+      "command": "/path/to/domain-tools-mcp-server/domain-tools-env/bin/python",
+      "args": ["/path/to/domain-tools-mcp-server/domain_tools_server.py"]
+    }
+  }
+}
 ```
 
-### Production Deployment
+VS Code uses the same entry under `servers` instead of `mcpServers`.
 
-#### Using systemd (Linux)
-
-1. Create a service file `/etc/systemd/system/domain-tools-mcp.service`:
-
-    ```ini
-    [Unit]
-    Description=Domain Tools MCP Server
-    After=network.target
-
-    [Service]
-    Type=simple
-    User=your-username
-    WorkingDirectory=/path/to/your/project
-    Environment=PATH=/path/to/your/project/domain-tools-env/bin
-    ExecStart=/path/to/your/project/domain-tools-env/bin/python domain_tools_server.py
-    Restart=always
-    RestartSec=10
-
-    [Install]
-    WantedBy=multi-user.target
-    ```
-
-2. Enable and start the service:
-
-    ```bash
-    sudo systemctl daemon-reload
-    sudo systemctl enable domain-tools-mcp.service
-    sudo systemctl start domain-tools-mcp.service
-    ```
-
-#### Using Docker
+### Docker
 
 1. Create a `Dockerfile`:
 
@@ -148,37 +131,16 @@ chmod +x domain_tools_server.py
     COPY requirements.txt .
     RUN pip install --no-cache-dir -r requirements.txt
     COPY domain_tools_server.py .
-    EXPOSE 8080
     CMD ["python", "domain_tools_server.py"]
     ```
 
-2. Build and run:
+2. Build it:
 
     ```bash
     docker build -t domain-tools-mcp .
-    docker run -p 8080:8080 domain-tools-mcp
     ```
 
----
-
-## Usage
-
-### MCP Client Integration
-
-The server implements the Model Context Protocol and can be integrated with any MCP-compatible client.
-
-**Example MCP Client Configuration:**
-```json
-{
-  "servers": {
-    "domain-tools": {
-      "command": "python",
-      "args": ["/path/to/domain_tools_server.py"],
-      "env": {}
-    }
-  }
-}
-```
+3. In the client configuration, use `docker` as the command and `["run", "-i", "--rm", "domain-tools-mcp"]` as the arguments. The `-i` is required: it keeps standard input open.
 
 ---
 
@@ -278,31 +240,7 @@ All tools return responses in the following format:
 ]
 ```
 
----
-
-## Configuration
-
-### DNS Resolver
-
-You can customize the DNS resolver in the server code:
-
-```python
-self.dns_resolver.nameservers = ['8.8.8.8', '8.8.4.4']
-self.dns_resolver.timeout = 10
-self.dns_resolver.lifetime = 30
-```
-
-### Environment Variables
-
-You can configure the server using environment variables:
-
-```bash
-export DNS_TIMEOUT=10
-export DNS_LIFETIME=30
-export WHOIS_TIMEOUT=30
-export SERVER_NAME="domain-tools"
-export SERVER_VERSION="1.0.0"
-```
+When a lookup fails, the result has `isError` set to `true` and the text says why.
 
 ---
 
@@ -311,20 +249,16 @@ export SERVER_VERSION="1.0.0"
 ### Common Issues
 
 - **Import Errors:**  
-  Run `pip install --upgrade mcp dnspython python-whois pydantic`.
+  Run `pip install -r requirements.txt` inside the virtual environment. Don't upgrade `mcp` on its own: this server needs `mcp` 1.x and does not start with 2.x.
 
 - **DNS Resolution Failures:**  
   - Check internet connectivity.
-  - Try different DNS servers.
-  - Increase timeout values.
+  - Try different DNS servers. The server uses the ones set on your system.
+  - If only domains with many TXT records time out, your router's DNS may not answer over TCP. Use a public DNS server such as `1.1.1.1` instead.
 
 - **WHOIS Lookup Failures:**  
   - Some domains may have restricted WHOIS access.
   - Rate limiting may be in effect.
-
-- **Permission Errors:**  
-  - Run with appropriate permissions.
-  - Use non-privileged ports for testing.
 
 ### Debug Mode
 
@@ -333,6 +267,16 @@ Enable debug logging by adding this to your server:
 ```python
 import logging
 logging.basicConfig(level=logging.DEBUG)
+```
+
+---
+
+## Tests
+
+The tests use fake WHOIS, RDAP and DNS replies, so they need no network:
+
+```bash
+python -m unittest
 ```
 
 ---
@@ -365,7 +309,7 @@ This project is licensed under the MIT License. See the [LICENSE](LICENSE) file 
 - [dnspython](https://www.dnspython.org/)
 - [python-whois](https://pypi.org/project/python-whois/)
 - [pydantic](https://docs.pydantic.dev/)
-- [MCP (Model Context Protocol)](https://github.com/microsoft/mcp)
+- [MCP (Model Context Protocol)](https://modelcontextprotocol.io)
 
 ---
 
@@ -377,5 +321,4 @@ This project is licensed under the MIT License. See the [LICENSE](LICENSE) file 
 
 ## Notes
 
-- This server is intended for use as a backend service or as part of a larger system that communicates using the MCP protocol.
-- For more information on MCP, see the [official documentation](https://github.com/microsoft/mcp).
+- For more information on MCP, see the [official documentation](https://modelcontextprotocol.io).

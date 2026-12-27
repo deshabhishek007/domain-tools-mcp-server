@@ -11,14 +11,17 @@ Author: Abhishek Deshpande (https://github.com/deshabhishek007)
 """
 
 import asyncio
+import functools
 import json
 import sys
 import socket
 import dns.resolver
 import dns.exception
+import httpx
 import whois
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence
+from urllib.parse import urlsplit
 from mcp import ClientSession, StdioServerParameters
 from mcp.server import Server, NotificationOptions
 from mcp.server.models import InitializationOptions
@@ -27,10 +30,78 @@ import mcp.types as types
 from pydantic import AnyUrl
 
 
+def clean_domain(value: str) -> str:
+    """Reduce a URL, host:port or bare domain to its hostname."""
+    value = value.strip()
+    if "://" not in value:
+        value = "//" + value.lstrip("/")
+    host = (urlsplit(value).hostname or "").rstrip(".")
+    if not host or any(c.isspace() for c in host):
+        raise ValueError("a domain name such as example.com is required")
+    return host
+
+
+def new_resolver() -> dns.resolver.Resolver:
+    """Create a resolver from the system's current DNS settings.
+
+    Made for each call, so the server can start offline and follow network changes.
+    """
+    resolver = dns.resolver.Resolver()
+    # The default limit of 512 bytes cuts off large TXT replies, and some routers
+    # don't answer the retry over TCP
+    resolver.use_edns(0, 0, 1232)
+    return resolver
+
+
+@functools.lru_cache(maxsize=1)
+def rdap_servers() -> dict[str, str]:
+    """Map each TLD to its RDAP server, from IANA's official list."""
+    response = httpx.get("https://data.iana.org/rdap/dns.json", timeout=10)
+    response.raise_for_status()
+    return {tld: urls[0] for tlds, urls in response.json()["services"] for tld in tlds}
+
+
+def rdap_lookup(domain: str) -> dict[str, Any]:
+    """Get registration data over RDAP, using the WHOIS result's field names.
+
+    Returns only the fields that have a value, so nothing for an unregistered
+    domain or a TLD without an RDAP server.
+    """
+    domain = whois.extract_domain(domain).encode("idna").decode()
+    server = rdap_servers().get(domain.rsplit(".", 1)[-1])
+    if not server:
+        return {}
+    response = httpx.get(f"{server}domain/{domain}", timeout=10, follow_redirects=True)
+    if response.status_code == 404:
+        return {}
+    response.raise_for_status()
+    data = response.json()
+
+    events = {e["eventAction"]: e.get("eventDate") for e in data.get("events", [])}
+    registrar = next(
+        (
+            field[3]
+            for entity in data.get("entities", [])
+            if "registrar" in entity.get("roles", []) and "vcardArray" in entity
+            for field in entity["vcardArray"][1]
+            if field[0] == "fn"
+        ),
+        None,
+    )
+    fields = {
+        "registrar": registrar,
+        "creation_date": events.get("registration"),
+        "expiration_date": events.get("expiration"),
+        "updated_date": events.get("last changed"),
+        "status": data.get("status"),
+        "name_servers": [ns["ldhName"] for ns in data.get("nameservers", []) if "ldhName" in ns],
+    }
+    return {name: value for name, value in fields.items() if value}
+
+
 class DomainToolsServer:
     def __init__(self):
         self.server = Server("domain-tools")
-        self.dns_resolver = dns.resolver.Resolver()
         self._setup_tools()
         
     def _setup_tools(self):
@@ -112,27 +183,31 @@ class DomainToolsServer:
             if not arguments:
                 raise ValueError("Missing arguments")
                 
+            # The lookups block, so run them in threads to keep the server responsive
             if name == "whois_lookup":
-                return await self._whois_lookup(arguments["domain"])
+                return await asyncio.to_thread(self._whois_lookup, arguments["domain"])
             elif name == "dns_records":
                 record_types = arguments.get("record_types", ["A", "AAAA", "MX", "NS", "TXT", "CNAME", "SOA"])
-                return await self._dns_records(arguments["domain"], record_types)
+                return await asyncio.to_thread(self._dns_records, arguments["domain"], record_types)
             elif name == "dns_health_check":
-                return await self._dns_health_check(arguments["domain"])
+                return await asyncio.to_thread(self._dns_health_check, arguments["domain"])
             elif name == "domain_analysis":
-                return await self._domain_analysis(arguments["domain"])
+                return await asyncio.to_thread(self._domain_analysis, arguments["domain"])
             else:
                 raise ValueError(f"Unknown tool: {name}")
 
-    async def _whois_lookup(self, domain: str) -> list[types.TextContent]:
+    def _whois_lookup(self, domain: str) -> list[types.TextContent]:
         """Perform WHOIS lookup for a domain."""
         try:
-            # Clean domain name
-            domain = domain.strip().lower()
-            if domain.startswith(('http://', 'https://')):
-                domain = domain.split('/')[2]
+            domain = clean_domain(domain)
             
-            w = whois.whois(domain)
+            whois_error = "no data"
+            try:
+                w = whois.whois(domain)
+            except Exception as e:
+                # A "not found" error carries the registry's whole reply: keep its first line
+                w = None
+                whois_error = (str(e).strip() or type(e).__name__).splitlines()[0]
             
             # Format WHOIS data
             whois_data = {
@@ -147,13 +222,27 @@ class DomainToolsServer:
                 "registrant_org": getattr(w, 'org', 'N/A'),
             }
             
+            # WHOIS has no data for some TLDs (.dev, .app) and no expiry date for
+            # others (.ai), so fill the gaps from RDAP, its replacement
+            if whois_data["expiration_date"] == "N/A":
+                try:
+                    whois_data.update(rdap_lookup(domain))
+                except (httpx.HTTPError, ValueError):
+                    pass
+            
+            if all(value in (None, "N/A", []) for key, value in whois_data.items() if key != "domain"):
+                raise ValueError(f"no registration data found, it may not be registered ({whois_error})")
+            
             # Calculate days until expiration
             if whois_data["expiration_date"] != "N/A":
                 try:
                     exp_date = datetime.fromisoformat(whois_data["expiration_date"].replace('Z', '+00:00'))
+                    if exp_date.tzinfo is None:
+                        # python-whois drops the timezone from UTC dates
+                        exp_date = exp_date.replace(tzinfo=timezone.utc)
                     days_until_expiry = (exp_date - datetime.now(timezone.utc)).days
                     whois_data["days_until_expiry"] = days_until_expiry
-                except:
+                except ValueError:
                     whois_data["days_until_expiry"] = "N/A"
             
             result = f"WHOIS Information for {domain}:\n\n"
@@ -162,21 +251,19 @@ class DomainToolsServer:
             return [types.TextContent(type="text", text=result)]
             
         except Exception as e:
-            error_msg = f"Error performing WHOIS lookup for {domain}: {str(e)}"
-            return [types.TextContent(type="text", text=error_msg)]
+            raise ValueError(f"Error performing WHOIS lookup for {domain}: {str(e)}") from e
 
-    async def _dns_records(self, domain: str, record_types: list[str]) -> list[types.TextContent]:
+    def _dns_records(self, domain: str, record_types: list[str]) -> list[types.TextContent]:
         """Query DNS records for a domain."""
         try:
-            domain = domain.strip().lower()
-            if domain.startswith(('http://', 'https://')):
-                domain = domain.split('/')[2]
+            domain = clean_domain(domain)
             
             dns_data = {"domain": domain, "records": {}}
+            resolver = new_resolver()
             
-            for record_type in record_types:
+            for record_type in map(str.upper, record_types):
                 try:
-                    answers = self.dns_resolver.resolve(domain, record_type)
+                    answers = resolver.resolve(domain, record_type)
                     records = []
                     
                     for answer in answers:
@@ -185,7 +272,7 @@ class DomainToolsServer:
                         elif record_type == 'SOA':
                             records.append(f"{answer.mname} {answer.rname} {answer.serial}")
                         elif record_type == 'TXT':
-                            records.append(f'"{answer.to_text()}"')
+                            records.append(b"".join(answer.strings).decode("utf-8", "replace"))
                         else:
                             records.append(str(answer))
                     
@@ -204,30 +291,31 @@ class DomainToolsServer:
             return [types.TextContent(type="text", text=result)]
             
         except Exception as e:
-            error_msg = f"Error querying DNS records for {domain}: {str(e)}"
-            return [types.TextContent(type="text", text=error_msg)]
+            raise ValueError(f"Error querying DNS records for {domain}: {str(e)}") from e
 
-    async def _dns_health_check(self, domain: str) -> list[types.TextContent]:
+    def _dns_health_check(self, domain: str) -> list[types.TextContent]:
         """Analyze DNS configuration for common issues."""
         try:
-            domain = domain.strip().lower()
-            if domain.startswith(('http://', 'https://')):
-                domain = domain.split('/')[2]
+            domain = clean_domain(domain)
             
             issues = []
             warnings = []
             info = []
+            resolver = new_resolver()
+            
+            # Mail, NS and SOA records belong to the registered domain, not to its subdomains
+            zone = whois.extract_domain(domain)
+            if zone != domain:
+                info.append(f"{domain} is a subdomain: mail, NS, SOA and DNSSEC results are for {zone}")
             
             # Check A records
             try:
-                a_records = self.dns_resolver.resolve(domain, 'A')
+                a_records = resolver.resolve(domain, 'A')
                 a_count = len(a_records)
                 info.append(f"Found {a_count} A record(s)")
                 
                 if a_count == 0:
                     issues.append("No A records found - domain may not be accessible")
-                elif a_count == 1:
-                    warnings.append("Only one A record found - consider adding redundancy")
                     
             except dns.resolver.NXDOMAIN:
                 issues.append("Domain does not exist (NXDOMAIN)")
@@ -236,19 +324,12 @@ class DomainToolsServer:
             
             # Check MX records
             try:
-                mx_records = self.dns_resolver.resolve(domain, 'MX')
+                mx_records = resolver.resolve(zone, 'MX')
                 mx_count = len(mx_records)
                 info.append(f"Found {mx_count} MX record(s)")
                 
                 if mx_count == 0:
                     warnings.append("No MX records found - email may not work")
-                elif mx_count == 1:
-                    warnings.append("Only one MX record - consider adding backup MX")
-                    
-                # Check MX record priorities
-                priorities = [mx.preference for mx in mx_records]
-                if len(set(priorities)) != len(priorities):
-                    warnings.append("Duplicate MX priorities found")
                     
             except dns.resolver.NoAnswer:
                 warnings.append("No MX records configured")
@@ -257,7 +338,7 @@ class DomainToolsServer:
             
             # Check NS records
             try:
-                ns_records = self.dns_resolver.resolve(domain, 'NS')
+                ns_records = resolver.resolve(zone, 'NS')
                 ns_count = len(ns_records)
                 info.append(f"Found {ns_count} NS record(s)")
                 
@@ -266,12 +347,14 @@ class DomainToolsServer:
                 elif ns_count > 13:
                     warnings.append("More than 13 NS records - may cause performance issues")
                     
+            except dns.resolver.NoAnswer:
+                info.append(f"{zone} has no NS records of its own - it is hosted in a parent zone")
             except Exception as e:
                 issues.append(f"Error checking NS records: {str(e)}")
             
             # Check SOA record
             try:
-                soa_records = self.dns_resolver.resolve(domain, 'SOA')
+                soa_records = resolver.resolve(zone, 'SOA')
                 soa = soa_records[0]
                 
                 # Check refresh interval (should be reasonable)
@@ -286,27 +369,48 @@ class DomainToolsServer:
                     
                 info.append(f"SOA Serial: {soa.serial}")
                 
+            except dns.resolver.NoAnswer:
+                pass  # Hosted in a parent zone, reported with the NS records
             except Exception as e:
                 issues.append(f"Error checking SOA record: {str(e)}")
             
             # Check for AAAA records (IPv6)
             try:
-                aaaa_records = self.dns_resolver.resolve(domain, 'AAAA')
+                aaaa_records = resolver.resolve(domain, 'AAAA')
                 info.append(f"Found {len(aaaa_records)} AAAA record(s) - IPv6 enabled")
             except dns.resolver.NoAnswer:
                 warnings.append("No AAAA records found - IPv6 not configured")
             except Exception:
                 pass
             
-            # Check CNAME at apex
+            # Check CNAME at apex (on a subdomain it is normal)
             try:
-                cname_records = self.dns_resolver.resolve(domain, 'CNAME')
-                if cname_records:
+                if domain == zone and resolver.resolve(domain, 'CNAME'):
                     issues.append("CNAME record found at domain apex - this violates RFC standards")
             except dns.resolver.NoAnswer:
                 pass  # No CNAME is good for apex
             except Exception:
                 pass
+            
+            # Check SPF, DMARC and DNSSEC
+            for label, name, record_type, prefix in (
+                ("SPF", zone, "TXT", "v=spf1"),
+                ("DMARC", f"_dmarc.{zone}", "TXT", "v=DMARC1"),
+                ("DNSSEC", zone, "DS", ""),
+            ):
+                try:
+                    found = [r.to_text().strip('"') for r in resolver.resolve(name, record_type)]
+                except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN):
+                    found = []
+                except Exception as e:
+                    warnings.append(f"Error checking {label}: {str(e)}")
+                    continue
+                if any(text.startswith(prefix) for text in found):
+                    info.append(f"{label} is set up")
+                elif label == "DNSSEC":
+                    info.append("DNSSEC is not enabled")  # Optional, and most domains go without
+                else:
+                    warnings.append(f"No {label} record found")
             
             # Compile results
             health_report = {
@@ -324,20 +428,20 @@ class DomainToolsServer:
             return [types.TextContent(type="text", text=result)]
             
         except Exception as e:
-            error_msg = f"Error performing DNS health check for {domain}: {str(e)}"
-            return [types.TextContent(type="text", text=error_msg)]
+            raise ValueError(f"Error performing DNS health check for {domain}: {str(e)}") from e
 
-    async def _domain_analysis(self, domain: str) -> list[types.TextContent]:
+    def _domain_analysis(self, domain: str) -> list[types.TextContent]:
         """Perform comprehensive domain analysis."""
         try:
-            domain = domain.strip().lower()
-            if domain.startswith(('http://', 'https://')):
-                domain = domain.split('/')[2]
+            domain = clean_domain(domain)
             
             # Gather all data
-            whois_result = await self._whois_lookup(domain)
-            dns_result = await self._dns_records(domain, ["A", "AAAA", "MX", "NS", "TXT", "CNAME", "SOA"])
-            health_result = await self._dns_health_check(domain)
+            try:
+                whois_text = self._whois_lookup(domain)[0].text
+            except ValueError as e:
+                whois_text = str(e)
+            dns_result = self._dns_records(domain, ["A", "AAAA", "MX", "NS", "TXT", "CNAME", "SOA"])
+            health_result = self._dns_health_check(domain)
             
             # Combine results
             analysis_report = f"""
@@ -345,7 +449,7 @@ COMPREHENSIVE DOMAIN ANALYSIS FOR: {domain}
 {'='*60}
 
 1. WHOIS INFORMATION:
-{whois_result[0].text}
+{whois_text}
 
 2. DNS RECORDS:
 {dns_result[0].text}
@@ -359,8 +463,7 @@ Analysis completed at: {datetime.now(timezone.utc).isoformat()}
             return [types.TextContent(type="text", text=analysis_report)]
             
         except Exception as e:
-            error_msg = f"Error performing comprehensive analysis for {domain}: {str(e)}"
-            return [types.TextContent(type="text", text=error_msg)]
+            raise ValueError(f"Error performing comprehensive analysis for {domain}: {str(e)}") from e
 
     def _format_date(self, date_obj) -> str:
         """Format date object to ISO string."""
