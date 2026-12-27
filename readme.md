@@ -3,110 +3,43 @@
 ![Python](https://img.shields.io/badge/python-3.13%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
-A Model Context Protocol (MCP) server for comprehensive domain analysis: WHOIS, DNS records, and DNS health checks.
+Lets Claude, Cursor and other AI assistants look up a domain's registration and DNS records, and check its DNS for problems.
 
----
+It runs on your computer and needs no API key. Lookups go straight to the public WHOIS, RDAP and DNS servers.
 
-## Table of Contents
+## What you can ask
 
-1. [Overview](#overview)
-2. [Features](#features)
-3. [Project Structure](#project-structure)
-4. [Requirements](#requirements)
-5. [Installation](#installation)
-6. [Usage](#usage)
-7. [API Reference](#api-reference)
-8. [Troubleshooting](#troubleshooting)
-9. [Tests](#tests)
-10. [Security Considerations](#security-considerations)
-11. [Support and Contribution](#support-and-contribution)
-12. [License](#license)
-13. [Acknowledgments](#acknowledgments)
+- "When does example.com expire?"
+- "Which name servers does example.com use?"
+- "Show me the MX and TXT records for example.com."
+- "Is anything wrong with the DNS of example.com?"
 
----
+## Install
 
-## Overview
-
-The Domain Tools MCP Server is a Model Context Protocol (MCP) server that provides comprehensive domain analysis capabilities. It offers tools for WHOIS lookups, DNS record queries, and DNS health checking to help you analyze and monitor domain configurations.
-
----
-
-## Features
-
-- **WHOIS Information**: Get detailed domain registration data, with RDAP filling in what WHOIS lacks (such as `.dev` and `.app`).
-- **DNS Records**: Query various DNS record types (A, AAAA, MX, NS, TXT, CNAME, SOA).
-- **DNS Health Checks**: Identify common DNS configuration issues, including missing SPF and DMARC records.
-- **Comprehensive Analysis**: Complete domain assessment in one tool.
-
----
-
-## Project Structure
-
-```
-.
-├── domain_tools_server.py   # Main server implementation
-├── test_domain_tools.py     # Offline tests
-├── requirements.txt
-├── .gitignore
-├── LICENSE
-└── readme.md
-```
-
----
-
-## Requirements
-
-- Python 3.13+ (recommended)
-- pip (Python package installer)
-- Internet connection for DNS/WHOIS queries
-
----
-
-## Installation
-
-### 1. Clone the Repository
+Python 3.13 or newer is recommended.
 
 ```bash
 git clone https://github.com/deshabhishek007/domain-tools-mcp-server.git
 cd domain-tools-mcp-server
-```
-
-### 2. Create a Virtual Environment (Recommended)
-
-```bash
 python3 -m venv domain-tools-env
-source domain-tools-env/bin/activate
+domain-tools-env/bin/pip install -r requirements.txt
 ```
 
-### 3. Install Dependencies
+## Connect it to your assistant
 
-```bash
-pip install -r requirements.txt
-```
-
-### 4. Verify Installation
-
-```bash
-python -c "import mcp, dns.resolver, whois; print('All dependencies installed successfully!')"
-```
-
----
-
-## Usage
-
-The server talks to its client over standard input and output. The client starts it when needed and stops it afterwards, so don't run it as a background service: with no client connected, it exits.
-
-In the examples below, use the full path to the Python inside your virtual environment, so that the dependencies are found.
+Your assistant starts the server when it needs it, so you never run it yourself.
 
 ### Claude Code
 
+Run this from the `domain-tools-mcp-server` folder:
+
 ```bash
-claude mcp add --scope user domain-tools -- /path/to/domain-tools-mcp-server/domain-tools-env/bin/python /path/to/domain-tools-mcp-server/domain_tools_server.py
+claude mcp add --scope user domain-tools -- "$PWD/domain-tools-env/bin/python" "$PWD/domain_tools_server.py"
 ```
 
-### Claude Desktop, Cursor and other clients
+### Claude Desktop, Cursor and others
 
-Add this to the client's MCP configuration file:
+Add this to the app's MCP configuration file with your own paths, then restart the app:
 
 ```json
 {
@@ -119,206 +52,33 @@ Add this to the client's MCP configuration file:
 }
 ```
 
-VS Code uses the same entry under `servers` instead of `mcpServers`.
+VS Code uses `servers` instead of `mcpServers`.
 
-### Docker
+## Tools
 
-1. Create a `Dockerfile`:
+| Tool | What it returns |
+|---|---|
+| `whois_lookup` | Registrar, name servers, status, important dates and days until expiry |
+| `dns_records` | A, AAAA, MX, NS, TXT, CNAME and SOA records, or only the types in `record_types` |
+| `dns_health_check` | `HEALTHY`, `WARNING` or `CRITICAL`, with the reasons. Also covers SPF, DMARC and DNSSEC |
+| `domain_analysis` | All three of the above in one report |
 
-    ```dockerfile
-    FROM python:3.13-slim
-    WORKDIR /app
-    COPY requirements.txt .
-    RUN pip install --no-cache-dir -r requirements.txt
-    COPY domain_tools_server.py .
-    CMD ["python", "domain_tools_server.py"]
-    ```
-
-2. Build it:
-
-    ```bash
-    docker build -t domain-tools-mcp .
-    ```
-
-3. In the client configuration, use `docker` as the command and `["run", "-i", "--rm", "domain-tools-mcp"]` as the arguments. The `-i` is required: it keeps standard input open.
-
----
-
-## API Reference
-
-### Available Tools
-
-#### 1. WHOIS Lookup
-
-- **Parameters:**  
-  - `domain` (string, required): Domain name to lookup
-
-- **Example Request:**
-    ```json
-    {
-      "tool": "whois_lookup",
-      "arguments": {
-        "domain": "example.com"
-      }
-    }
-    ```
-
-- **Sample Output:**
-    ```json
-    {
-      "domain": "example.com",
-      "registrar": "Example Registrar Inc.",
-      "creation_date": "2023-01-15T00:00:00Z",
-      "expiration_date": "2025-01-15T00:00:00Z",
-      "updated_date": "2024-01-15T00:00:00Z",
-      "status": ["clientTransferProhibited"],
-      "name_servers": ["ns1.example.com", "ns2.example.com"],
-      "days_until_expiry": 215
-    }
-    ```
-
-#### 2. DNS Records Query
-
-- **Parameters:**  
-  - `domain` (string, required): Domain name to query  
-  - `record_types` (array, optional): DNS record types to query (default: `["A", "AAAA", "MX", "NS", "TXT", "CNAME", "SOA"]`)
-
-- **Example Request:**
-    ```json
-    {
-      "tool": "dns_records",
-      "arguments": {
-        "domain": "example.com",
-        "record_types": ["A", "MX", "NS"]
-      }
-    }
-    ```
-
-#### 3. DNS Health Check
-
-- **Parameters:**  
-  - `domain` (string, required): Domain name to analyze
-
-- **Example Request:**
-    ```json
-    {
-      "tool": "dns_health_check",
-      "arguments": {
-        "domain": "example.com"
-      }
-    }
-    ```
-
-#### 4. Complete Domain Analysis
-
-- **Parameters:**  
-  - `domain` (string, required): Domain name to analyze
-
-- **Example Request:**
-    ```json
-    {
-      "tool": "domain_analysis",
-      "arguments": {
-        "domain": "example.com"
-      }
-    }
-    ```
-
-### Tool Schemas
-
-Each tool follows a JSON schema for input. See the code for full details.
-
-### Response Format
-
-All tools return responses in the following format:
-```json
-[
-  {
-    "type": "text",
-    "text": "Tool-specific formatted output"
-  }
-]
-```
-
-When a lookup fails, the result has `isError` set to `true` and the text says why.
-
----
+Every tool takes a `domain`, which can also be a full URL. If a lookup fails, the tool returns an error that says why.
 
 ## Troubleshooting
 
-### Common Issues
+- **The server doesn't start:** run the `pip install` step again. Don't upgrade `mcp` on its own, because this server needs version 1.x and doesn't start with 2.x.
+- **DNS lookups time out:** the server uses your system's DNS settings. If only domains with many TXT records fail, your router may not answer DNS over TCP. Try a public DNS server such as `1.1.1.1`.
+- **WHOIS details are missing:** some registries hide them or limit how often you can ask.
 
-- **Import Errors:**  
-  Run `pip install -r requirements.txt` inside the virtual environment. Don't upgrade `mcp` on its own: this server needs `mcp` 1.x and does not start with 2.x.
+## Contributing
 
-- **DNS Resolution Failures:**  
-  - Check internet connectivity.
-  - Try different DNS servers. The server uses the ones set on your system.
-  - If only domains with many TXT records time out, your router's DNS may not answer over TCP. Use a public DNS server such as `1.1.1.1` instead.
-
-- **WHOIS Lookup Failures:**  
-  - Some domains may have restricted WHOIS access.
-  - Rate limiting may be in effect.
-
-### Debug Mode
-
-Enable debug logging by adding this to your server:
-
-```python
-import logging
-logging.basicConfig(level=logging.DEBUG)
-```
-
----
-
-## Tests
-
-The tests use fake WHOIS, RDAP and DNS replies, so they need no network:
+Issues and pull requests are welcome. Run the tests before you send a change; they don't need a network connection:
 
 ```bash
-python -m unittest
+domain-tools-env/bin/python -m unittest
 ```
 
----
+## Credits and license
 
-## Security Considerations
-
-- **Input Validation:** Always validate domain inputs.
-- **Rate Limiting:** Implement rate limiting to prevent abuse.
-- **Network Security:** Use secure DNS resolvers.
-- **Logging:** Log all queries for audit purposes.
-- **Access Control:** Implement authentication if needed.
-
----
-
-## Support and Contribution
-
-- For issues, feature requests, or contributions, please open an issue or pull request on GitHub.
-- Contributions are welcome! Please review the troubleshooting section and provide detailed error messages and logs if reporting bugs.
-
----
-
-## License
-
-This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.
-
----
-
-## Acknowledgments
-
-- [dnspython](https://www.dnspython.org/)
-- [python-whois](https://pypi.org/project/python-whois/)
-- [pydantic](https://docs.pydantic.dev/)
-- [MCP (Model Context Protocol)](https://modelcontextprotocol.io)
-
----
-
-## Author
-
-- Abhishek Deshpande([@deshabhishek007](https://github.com/deshabhishek007))
-
----
-
-## Notes
-
-- For more information on MCP, see the [official documentation](https://modelcontextprotocol.io).
+Made by [Abhishek Deshpande](https://github.com/deshabhishek007) with [dnspython](https://www.dnspython.org/), [python-whois](https://pypi.org/project/python-whois/), [httpx](https://www.python-httpx.org/) and the [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk). Released under the [MIT License](LICENSE).
