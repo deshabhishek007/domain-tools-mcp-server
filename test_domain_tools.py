@@ -161,6 +161,22 @@ class Dns(unittest.TestCase):
         self.assertEqual(self.health("www.x.com", HEALTHY | www | {("www.x.com", "CNAME"): ["x.com."]})["issues"], [])
         self.assertEqual(len(self.health("x.com", HEALTHY | {("x.com", "CNAME"): ["y.com."]})["issues"]), 1)
 
+    def test_subdomain_with_its_own_mail_is_checked_itself(self):
+        mail = {
+            ("mail.x.com", "A"): ["192.0.2.1"],
+            ("mail.x.com", "AAAA"): ["2001:db8::1"],
+            ("mail.x.com", "MX"): ["10 a.x."],
+            ("mail.x.com", "TXT"): ['"v=spf1 -all"'],
+        }
+        no_mail = {key: value for key, value in HEALTHY.items() if key[1] not in ("MX", "TXT")}
+        # Its own records count, even when the registered domain has none
+        self.assertEqual(self.health("mail.x.com", no_mail | mail)["warnings"], ["No DMARC record found"])
+        # DMARC is inherited from the registered domain
+        self.assertEqual(self.health("mail.x.com", HEALTHY | mail)["warnings"], [])
+        # SPF is not, so a gap must not be hidden by the registered domain's record
+        del mail["mail.x.com", "TXT"]
+        self.assertEqual(self.health("mail.x.com", HEALTHY | mail)["warnings"], ["No SPF record found"])
+
     def test_host_inside_a_shared_zone_is_not_critical(self):
         self.assertEqual(self.health("me.github.io", {("me.github.io", "A"): ["192.0.2.1"]})["issues"], [])
 

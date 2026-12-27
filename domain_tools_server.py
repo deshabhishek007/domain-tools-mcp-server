@@ -53,6 +53,15 @@ def new_resolver() -> dns.resolver.Resolver:
     return resolver
 
 
+def has_record(resolver: dns.resolver.Resolver, name: str, record_type: str, prefix: str = "") -> bool:
+    """Check whether a name has a record of this type that starts with prefix."""
+    try:
+        answers = resolver.resolve(name, record_type)
+    except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN):
+        return False
+    return any(answer.to_text().strip('"').startswith(prefix) for answer in answers)
+
+
 @functools.lru_cache(maxsize=1)
 def rdap_servers() -> dict[str, str]:
     """Map each TLD to its RDAP server, from IANA's official list."""
@@ -303,10 +312,19 @@ class DomainToolsServer:
             info = []
             resolver = new_resolver()
             
-            # Mail, NS and SOA records belong to the registered domain, not to its subdomains
+            # NS and SOA records belong to the registered domain. So does mail, unless
+            # the subdomain has its own: MX and SPF records are not inherited
             zone = whois.extract_domain(domain)
+            mail_domain = zone
             if zone != domain:
-                info.append(f"{domain} is a subdomain: mail, NS, SOA and DNSSEC results are for {zone}")
+                try:
+                    own_mail = has_record(resolver, domain, "MX") or has_record(resolver, domain, "TXT", "v=spf1")
+                except Exception:
+                    own_mail = True  # The mail checks below report the failure
+                if own_mail:
+                    mail_domain = domain
+                info.append(f"{domain} is a subdomain: NS, SOA and DNSSEC results are for {zone}")
+                info.append(f"Mail results are for {mail_domain}")
             
             # Check A records
             try:
@@ -324,7 +342,7 @@ class DomainToolsServer:
             
             # Check MX records
             try:
-                mx_records = resolver.resolve(zone, 'MX')
+                mx_records = resolver.resolve(mail_domain, 'MX')
                 mx_count = len(mx_records)
                 info.append(f"Found {mx_count} MX record(s)")
                 
@@ -393,19 +411,18 @@ class DomainToolsServer:
                 pass
             
             # Check SPF, DMARC and DNSSEC
-            for label, name, record_type, prefix in (
-                ("SPF", zone, "TXT", "v=spf1"),
-                ("DMARC", f"_dmarc.{zone}", "TXT", "v=DMARC1"),
-                ("DNSSEC", zone, "DS", ""),
+            for label, names, record_type, prefix in (
+                ("SPF", [mail_domain], "TXT", "v=spf1"),
+                # A subdomain without its own DMARC record uses the registered domain's
+                ("DMARC", [f"_dmarc.{mail_domain}", f"_dmarc.{zone}"], "TXT", "v=DMARC1"),
+                ("DNSSEC", [zone], "DS", ""),
             ):
                 try:
-                    found = [r.to_text().strip('"') for r in resolver.resolve(name, record_type)]
-                except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN):
-                    found = []
+                    found = any(has_record(resolver, name, record_type, prefix) for name in names)
                 except Exception as e:
                     warnings.append(f"Error checking {label}: {str(e)}")
                     continue
-                if any(text.startswith(prefix) for text in found):
+                if found:
                     info.append(f"{label} is set up")
                 elif label == "DNSSEC":
                     info.append("DNSSEC is not enabled")  # Optional, and most domains go without
