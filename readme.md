@@ -2,6 +2,8 @@
 
 ![Python](https://img.shields.io/badge/python-3.13%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-deshabhishek007-domain-tools-mcp-server-02ec5061/badge.svg)](https://www.tensorblock.co/mcp/servers/github-deshabhishek007-domain-tools-mcp-server-02ec5061)
+
 
 Lets Claude, Cursor and other AI assistants look up a domain's registration and DNS records, and check its DNS for problems.
 
